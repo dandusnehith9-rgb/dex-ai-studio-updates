@@ -1,0 +1,55 @@
+name: Publish Windows update
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '19 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: windows-update-channel
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: dandusnehith9-rgb/dex-ai-studio
+      CHANNEL: ${{ github.repository }}
+    steps:
+      - name: Promote the latest verified stable Windows release
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$SOURCE/releases/latest" > source.json
+          tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' source.json)
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          assets=(DEX-AI-Studio-Setup.exe DEX-AI-Studio-Portable.exe DEX-AI-Studio-Updater.exe SHA256SUMS.txt build-info.json)
+          digests() {
+            for file in "${assets[@]}"; do
+              jq -er --arg file "$file" '.assets[] | select(.name == $file and .state == "uploaded") | .digest | select(test("^sha256:[a-f0-9]{64}$")) | ltrimstr("sha256:") + "  " + $file' "$1"
+            done
+          }
+          digests source.json > expected
+          if gh api "repos/$CHANNEL/releases/tags/$tag" > existing.json 2>/dev/null; then
+            jq -e '(.draft == false and .prerelease == false)' existing.json
+            digests existing.json > published
+            diff expected published
+            echo "$tag already published and verified."
+            exit 0
+          fi
+          current=$(gh release list --repo "$CHANNEL" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')
+          if [[ -n "$current" && "$(printf '%s\n' "$current" "$tag" | sort -V | tail -1)" != "$tag" ]]; then
+            echo "Refusing to roll back from $current to $tag." >&2
+            exit 1
+          fi
+          mkdir assets
+          for file in "${assets[@]}"; do
+            gh release download "$tag" --repo "$SOURCE" --pattern "$file" --dir assets
+          done
+          (cd assets && sha256sum -c ../expected && sha256sum -c SHA256SUMS.txt)
+          jq -e --arg v "${tag#v}" '.version == $v' assets/build-info.json
+          jq -r '.body' source.json > notes.md
+          gh release create "$tag" assets/* --repo "$CHANNEL" --target "$GITHUB_SHA" --title "DEX AI Studio ${tag#v}" --notes-file notes.md
+          gh api "repos/$CHANNEL/releases/tags/$tag" > release.json
+          digests release.json > published
+          diff expected published
